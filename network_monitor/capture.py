@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 import re
 import subprocess
 import time
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Optional
 
 
 @dataclass
@@ -17,6 +17,55 @@ class ByteCounter:
     up: int = 0
     # 下行累计字节数（远端 -> 本机）
     down: int = 0
+
+
+@dataclass
+class RTTSample:
+    """单个RTT采样点。"""
+    rtt_ms: float
+    timestamp: float
+    protocol: str  # 'TCP' or 'UDP'
+
+
+@dataclass
+class RTTStats:
+    """RTT统计信息。"""
+    # 最近N个RTT采样的滚动窗口
+    samples: deque = field(default_factory=lambda: deque(maxlen=50))
+    # 当前平均RTT（毫秒）
+    avg_rtt_ms: float = 0.0
+    # 最小RTT
+    min_rtt_ms: float = 0.0
+    # 最大RTT
+    max_rtt_ms: float = 0.0
+    # 标准差
+    stddev_ms: float = 0.0
+    # 样本数量
+    sample_count: int = 0
+    
+    def add_sample(self, rtt_ms: float, timestamp: float, protocol: str) -> None:
+        """添加RTT样本并重新计算统计值。"""
+        self.samples.append(RTTSample(rtt_ms, timestamp, protocol))
+        self.sample_count += 1
+        
+        if len(self.samples) > 0:
+            values = [s.rtt_ms for s in self.samples]
+            self.avg_rtt_ms = sum(values) / len(values)
+            self.min_rtt_ms = min(values)
+            self.max_rtt_ms = max(values)
+            
+            if len(values) > 1:
+                mean = self.avg_rtt_ms
+                variance = sum((x - mean) ** 2 for x in values) / len(values)
+                self.stddev_ms = variance ** 0.5
+
+
+@dataclass
+class PendingACK:
+    """等待ACK的包信息。"""
+    seq_num: int
+    timestamp: float
+    size: int
 
 
 @dataclass
@@ -35,6 +84,8 @@ class SampleSnapshot:
     pid_rates: Dict[int, RateCounter]
     remote_rates: Dict[str, RateCounter]
     pid_remote_rates: Dict[int, Dict[str, RateCounter]]
+    # 新增：应用层 RTT 统计（按 (pid, remote_ip) 维度）
+    rtt_stats: Optional[Dict[tuple, RTTStats]] = None
 
 
 @dataclass
@@ -111,6 +162,12 @@ class WinDivertCaptureEngine:
         self._focused_mode = False
         self._focused_pid: int | None = None
         self._focused_ip: str = ""
+        
+        # RTT 追踪：按 (pid, remote_ip) 维度统计应用层 RTT
+        # TCP: 通过 SYN->SYN-ACK 和 Data->ACK 计算 RTT
+        # UDP: 通过请求 - 响应时间差估算（需要应用层协议识别）
+        self._tcp_pending_acks: dict[int, dict[int, PendingACK]] = defaultdict(dict)  # pid -> seq -> PendingACK
+        self._rtt_stats: dict[Tuple[int, str], RTTStats] = {}  # (pid, remote_ip) -> RTTStats
 
     def enter_focused_mode(self, pid: int | None, ip: str) -> None:
         """进入专注模式，只追踪特定PID和IP的数据包。"""
@@ -449,6 +506,164 @@ class WinDivertCaptureEngine:
                             self._prev_pid_remote[pid].pop(remote, None)
                     if not remote_seen:
                         self._pid_remote_last_seen.pop(pid, None)
+                        
+                        # 清理 RTT 统计数据
+                        stale_rtt_keys = [k for k in list(self._rtt_stats.keys()) if k[0] == pid]
+                        for key in stale_rtt_keys:
+                            self._rtt_stats.pop(key, None)
+
+    def _update_rtt_tracking(
+        self,
+        packet: object,
+        protocol: int,
+        pid: int,
+        remote_addr: str,
+        is_outbound: bool,
+        timestamp: float
+    ) -> None:
+        """更新 TCP/UDP RTT 追踪。
+        
+        TCP RTT 计算方法：
+        1. SYN -> SYN-ACK: 握手 RTT
+        2. Data -> ACK: 数据传输 RTT
+        
+        UDP RTT 计算方法：
+        1. 请求包 -> 响应包：基于时间窗口的估算 RTT
+        """
+        with self._lock:
+            rtt_key = (pid, remote_addr)
+            
+            if protocol == 6:  # TCP
+                self._update_tcp_rtt(packet, pid, remote_addr, is_outbound, timestamp, rtt_key)
+            elif protocol == 17:  # UDP
+                self._update_udp_rtt(pid, remote_addr, is_outbound, timestamp, rtt_key)
+    
+    def _update_tcp_rtt(
+        self,
+        packet: object,
+        pid: int,
+        remote_addr: str,
+        is_outbound: bool,
+        timestamp: float,
+        rtt_key: tuple
+    ) -> None:
+        """TCP RTT 追踪：SYN->SYN-ACK 和 Data->ACK。"""
+        # 获取 TCP 标志位
+        tcp_flags = getattr(packet, 'tcp_flags', 0)
+        seq_num = getattr(packet, 'tcp_seq', 0)
+        ack_num = getattr(packet, 'tcp_ack', 0)
+        
+        # TCP SYN (客户端发起连接)
+        if is_outbound and (tcp_flags & 0x02):  # SYN flag
+            self._tcp_pending_acks[pid][seq_num] = PendingACK(
+                seq_num=seq_num,
+                timestamp=timestamp,
+                size=0
+            )
+            # 清理旧的 pending ACKs（防止内存泄漏）
+            cutoff = timestamp - 30.0  # 30 秒超时
+            self._tcp_pending_acks[pid] = {
+                k: v for k, v in self._tcp_pending_acks[pid].items()
+                if v.timestamp > cutoff
+            }
+        
+        # TCP SYN-ACK (服务器响应)
+        elif not is_outbound and (tcp_flags & 0x12) == 0x12:  # SYN+ACK flags
+            # 查找对应的 SYN 包
+            if pid in self._tcp_pending_acks:
+                # ACK number - 1 = original SYN sequence number
+                expected_syn_seq = ack_num - 1
+                if expected_syn_seq in self._tcp_pending_acks[pid]:
+                    syn_packet = self._tcp_pending_acks[pid].pop(expected_syn_seq)
+                    rtt_ms = (timestamp - syn_packet.timestamp) * 1000.0
+                    if rtt_key not in self._rtt_stats:
+                        self._rtt_stats[rtt_key] = RTTStats()
+                    self._rtt_stats[rtt_key].add_sample(rtt_ms, timestamp, 'TCP')
+        
+        # TCP Data -> ACK (数据传输)
+        elif not is_outbound and (tcp_flags & 0x10):  # ACK flag
+            # 尝试匹配之前发送的数据包
+            if pid in self._tcp_pending_acks:
+                # 查找最近的未确认数据包
+                min_rtt = float('inf')
+                matched_seq = None
+                for seq, pending in list(self._tcp_pending_acks[pid].items()):
+                    if pending.size > 0:  # 有数据的包
+                        rtt_ms = (timestamp - pending.timestamp) * 1000.0
+                        if 0 < rtt_ms < min_rtt and rtt_ms < 5000:  # 5 秒内
+                            min_rtt = rtt_ms
+                            matched_seq = seq
+                
+                if matched_seq is not None:
+                    pending = self._tcp_pending_acks[pid].pop(matched_seq)
+                    rtt_ms = (timestamp - pending.timestamp) * 1000.0
+                    if rtt_key not in self._rtt_stats:
+                        self._rtt_stats[rtt_key] = RTTStats()
+                    self._rtt_stats[rtt_key].add_sample(rtt_ms, timestamp, 'TCP')
+        
+        # TCP 出站数据包（记录用于后续 ACK 匹配）
+        elif is_outbound:
+            payload_len = len(getattr(packet, 'raw', b''))
+            if payload_len > 0:
+                self._tcp_pending_acks[pid][seq_num] = PendingACK(
+                    seq_num=seq_num,
+                    timestamp=timestamp,
+                    size=payload_len
+                )
+                # 限制 pending 队列大小
+                if len(self._tcp_pending_acks[pid]) > 1000:
+                    # 保留最近的 500 个
+                    items = sorted(
+                        self._tcp_pending_acks[pid].items(),
+                        key=lambda x: x[1].timestamp,
+                        reverse=True
+                    )[:500]
+                    self._tcp_pending_acks[pid] = dict(items)
+    
+    def _update_udp_rtt(
+        self,
+        pid: int,
+        remote_addr: str,
+        is_outbound: bool,
+        timestamp: float,
+        rtt_key: tuple
+    ) -> None:
+        """UDP RTT 追踪：基于请求 - 响应时间窗口的估算。
+        
+        由于 UDP 无连接，我们使用简化的方法：
+        - 记录出站包时间戳
+        - 当收到入站包时，计算最近出站包的时间差作为 RTT 估算
+        """
+        # 简单的 UDP RTT 估算：使用滑动窗口
+        if not hasattr(self, '_udp_pending'):
+            self._udp_pending: dict[int, deque] = defaultdict(lambda: deque(maxlen=100))
+        
+        if is_outbound:
+            # 记录出站包
+            self._udp_pending[pid].append(('out', timestamp))
+        else:
+            # 收到入站包，查找最近的出站包
+            if pid in self._udp_pending:
+                for i, (direction, out_ts) in enumerate(self._udp_pending[pid]):
+                    if direction == 'out':
+                        rtt_ms = (timestamp - out_ts) * 1000.0
+                        if 0 < rtt_ms < 5000:  # 5 秒内认为是有效响应
+                            if rtt_key not in self._rtt_stats:
+                                self._rtt_stats[rtt_key] = RTTStats()
+                            self._rtt_stats[rtt_key].add_sample(rtt_ms, timestamp, 'UDP')
+                            # 移除已匹配的出站包
+                            self._udp_pending[pid].remove((direction, out_ts))
+                            break
+    
+    def get_rtt_stats(self, pid: int, remote_addr: str) -> RTTStats | None:
+        """获取指定 PID 和远端 IP 的 RTT 统计信息。"""
+        with self._lock:
+            return self._rtt_stats.get((pid, remote_addr))
+    
+    def get_all_rtt_stats(self) -> dict[tuple, RTTStats]:
+        """获取所有 RTT 统计信息快照。"""
+        with self._lock:
+            return dict(self._rtt_stats)
 
     def sample(self) -> SampleSnapshot:
         """生成一次采样快照（累计值差分 -> bit/s）。"""
@@ -477,12 +692,16 @@ class WinDivertCaptureEngine:
             self._prev_pid = pid_now
             self._prev_remote = remote_now
             self._prev_pid_remote = pid_remote_now
+            
+            # 获取 RTT 统计快照
+            rtt_stats_snapshot = dict(self._rtt_stats) if self._rtt_stats else None
 
         return SampleSnapshot(
             dt=dt,
             pid_rates=pid_rates,
             remote_rates=remote_rates,
             pid_remote_rates=pid_remote_rates,
+            rtt_stats=rtt_stats_snapshot,
         )
 
     def health_snapshot(self) -> CaptureHealth:
