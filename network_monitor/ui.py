@@ -41,6 +41,8 @@ class CurrentMetrics:
     ip: str
     location: str
     probe_target: str
+    # 新增：应用层 RTT（从抓包数据计算的真实游戏延迟）
+    app_rtt_ms: float | None = None
 
 
 class NetworkMonitorApp(tk.Tk):
@@ -147,6 +149,7 @@ class NetworkMonitorApp(tk.Tk):
             ip="",
             location="未知",
             probe_target="",
+            app_rtt_ms=None,
         )
 
         # 会话统计数据
@@ -1378,7 +1381,7 @@ class NetworkMonitorApp(tk.Tk):
     def _collect_lan_metrics(self, snapshot: SampleSnapshot) -> CurrentMetrics:
         """按局域网设备模式收集指标。"""
         if not self.selected_lan_ip:
-            return CurrentMetrics("未选择局域网设备", 0.0, 0.0, None, 0.0, "", "局域网", "")
+            return CurrentMetrics("未选择局域网设备", 0.0, 0.0, None, 0.0, "", "局域网", "", None)
 
         rate = snapshot.remote_rates.get(self.selected_lan_ip, RateCounter())
         self.target_probe.set_target(self.selected_lan_ip)
@@ -1390,6 +1393,15 @@ class NetworkMonitorApp(tk.Tk):
         if self.selected_lan_type:
             target_text += f" [{self.selected_lan_type}]"
 
+        # 获取应用层 RTT
+        app_rtt_ms = None
+        if snapshot.rtt_stats:
+            # 局域网模式下，查找该 IP 的 RTT 统计（使用任意 PID）
+            for (pid, ip), rtt_stat in snapshot.rtt_stats.items():
+                if ip == self.selected_lan_ip and rtt_stat.sample_count > 0:
+                    app_rtt_ms = rtt_stat.avg_rtt_ms
+                    break
+
         return CurrentMetrics(
             target_text,
             rate.up_bps,
@@ -1399,12 +1411,13 @@ class NetworkMonitorApp(tk.Tk):
             self.selected_lan_ip,
             "局域网",
             self.selected_lan_ip,
+            app_rtt_ms,
         )
 
     def _collect_process_metrics(self, snapshot: SampleSnapshot) -> CurrentMetrics:
         """按进程模式收集指标。"""
         if not self.selected_pid:
-            return CurrentMetrics("未选择进程", 0.0, 0.0, None, 0.0, "", "未知", "")
+            return CurrentMetrics("未选择进程", 0.0, 0.0, None, 0.0, "", "未知", "", None)
 
         process_name = self.process_by_pid.get(self.selected_pid, "未知进程")
         rate = snapshot.pid_rates.get(self.selected_pid, RateCounter())
@@ -1420,6 +1433,16 @@ class NetworkMonitorApp(tk.Tk):
 
         ip = probe_target if self._is_ip_address(probe_target) else ""
         location = self._resolve_ip_location(ip)
+        
+        # 获取应用层 RTT（从抓包数据计算的真实游戏延迟）
+        app_rtt_ms = None
+        if snapshot.rtt_stats and self.selected_pid:
+            # 查找当前主服务器的 RTT 统计
+            rtt_key = (self.selected_pid, ip) if ip else None
+            if rtt_key and rtt_key in snapshot.rtt_stats:
+                rtt_stat = snapshot.rtt_stats[rtt_key]
+                if rtt_stat.sample_count > 0:
+                    app_rtt_ms = rtt_stat.avg_rtt_ms
 
         if source == "manual":
             target_text += f"  |  手动锁定：{probe_target}（{location}）"
@@ -1428,7 +1451,7 @@ class NetworkMonitorApp(tk.Tk):
         elif source == "active":
             target_text += f"  |  最活跃远端：{probe_target}"
 
-        return CurrentMetrics(target_text, rate.up_bps, rate.down_bps, latency_ms, loss_pct, ip, location, probe_target)
+        return CurrentMetrics(target_text, rate.up_bps, rate.down_bps, latency_ms, loss_pct, ip, location, probe_target, app_rtt_ms)
 
     def _choose_process_probe_target(self, pid: int, pid_remote: dict[str, RateCounter]) -> tuple[str, str]:
         """按优先级选择进程探测目标：手动锁定 > 主服务器 > 最活跃。"""
@@ -1624,20 +1647,43 @@ class NetworkMonitorApp(tk.Tk):
 
         ip = target if self._is_ip_address(target) else pick_preferred_ip(self._resolved_ips)
         location = self._resolve_ip_location(ip)
-        return CurrentMetrics(target, total_up, total_down, latency_ms, loss_pct, ip, location, target)
+        
+        # 获取应用层 RTT
+        app_rtt_ms = None
+        if snapshot.rtt_stats:
+            for resolved_ip in self._resolved_ips:
+                for (pid, rtt_ip), rtt_stat in snapshot.rtt_stats.items():
+                    if rtt_ip == resolved_ip and rtt_stat.sample_count > 0:
+                        app_rtt_ms = rtt_stat.avg_rtt_ms
+                        break
+                if app_rtt_ms is not None:
+                    break
+        
+        return CurrentMetrics(target, total_up, total_down, latency_ms, loss_pct, ip, location, target, app_rtt_ms)
 
     def _render_metrics(self, metrics: CurrentMetrics) -> None:
         """把当前指标渲染到右侧信息面板。"""
         self.target_label.configure(text=f"目标：{metrics.target_text}")
         self.up_value.configure(text=format_rate_mbps(metrics.up_bps))
         self.down_value.configure(text=format_rate_mbps(metrics.down_bps))
-        self.latency_value.configure(text="-" if metrics.latency_ms is None else f"{metrics.latency_ms:.0f} ms")
+        
+        # 优先显示应用层 RTT（真实游戏延迟），如果没有则显示 ICMP Ping 延迟
+        display_latency = metrics.app_rtt_ms if metrics.app_rtt_ms is not None else metrics.latency_ms
+        if display_latency is not None:
+            latency_text = f"{display_latency:.0f} ms"
+            if metrics.app_rtt_ms is not None and metrics.latency_ms is not None:
+                # 同时显示两种延迟，帮助用户理解差异
+                latency_text += f" (ICMP: {metrics.latency_ms:.0f}ms)"
+        else:
+            latency_text = "-"
+        self.latency_value.configure(text=latency_text)
+        
         self.loss_value.configure(text=f"{metrics.loss_pct:.1f}%")
 
         show_ip = metrics.ip or "-"
         self.ip_label.configure(text=f"当前 IP：{show_ip}")
         self.location_label.configure(text=f"IP 归属地：{metrics.location}")
-        self.quality_value.configure(text=f"质量：{quality_text(metrics.latency_ms, metrics.loss_pct)}")
+        self.quality_value.configure(text=f"质量：{quality_text(display_latency, metrics.loss_pct)}")
 
         level, label = self._calc_strength_level(metrics)
         self._render_strength(level)
