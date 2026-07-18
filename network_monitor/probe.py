@@ -467,6 +467,24 @@ class TargetPingMonitor:
             thread_alive=thread_alive,
         )
 
+    def _apply_probe_result(self, target: str, result: TargetQuality, *, now: float) -> bool:
+        """仅当探测目标仍有效时写入结果，避免目标切换竞态。"""
+        with self._lock:
+            if not target or self._target != target:
+                return False
+
+            if result.success:
+                self._latest_latency_ms = result.latency_ms
+                self._loss_series.append(0)
+            else:
+                self._latest_latency_ms = None
+                self._loss_series.append(1)
+
+            loss_ratio = sum(self._loss_series) / max(1, len(self._loss_series))
+            self._latest_loss_pct = loss_ratio * 100.0
+            self._last_update = float(now)
+            return True
+
     def _run(self) -> None:
         """探测主循环。"""
         while self._running.is_set():
@@ -478,23 +496,7 @@ class TargetPingMonitor:
                 continue
 
             result = ping_once(target)
-            with self._lock:
-                if not self._target:
-                    continue
-
-                if result.success:
-                    # 成功样本记为 0（未丢）
-                    self._latest_latency_ms = result.latency_ms
-                    self._loss_series.append(0)
-                else:
-                    # 失败样本记为 1（丢包）
-                    self._latest_latency_ms = None
-                    self._loss_series.append(1)
-
-                # 滚动窗口丢包率 = 窗口内失败样本占比
-                loss_ratio = sum(self._loss_series) / max(1, len(self._loss_series))
-                self._latest_loss_pct = loss_ratio * 100.0
-                self._last_update = time.time()
+            self._apply_probe_result(target, result, now=time.time())
 
             time.sleep(self._interval)
 

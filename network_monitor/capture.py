@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 import re
 import subprocess
 import time
 from typing import Dict, Tuple
+
+from .flow_health import EndpointKey, EndpointTelemetry, EndpointTelemetryStore
 
 
 @dataclass
@@ -35,6 +37,7 @@ class SampleSnapshot:
     pid_rates: Dict[int, RateCounter]
     remote_rates: Dict[str, RateCounter]
     pid_remote_rates: Dict[int, Dict[str, RateCounter]]
+    endpoint_telemetry: Dict[EndpointKey, EndpointTelemetry] = field(default_factory=dict)
 
 
 @dataclass
@@ -111,6 +114,30 @@ class WinDivertCaptureEngine:
         self._focused_mode = False
         self._focused_pid: int | None = None
         self._focused_ip: str = ""
+
+        # 进程-远端端点滚动遥测，用于判断数据面流状态
+        self._endpoint_store = EndpointTelemetryStore(window_size=120, stale_after_sec=180.0)
+
+    def record_endpoint_packet(
+        self,
+        key: EndpointKey,
+        *,
+        timestamp: float,
+        direction: str,
+        payload_bytes: int,
+    ) -> None:
+        """记录已归因数据包的端点遥测。"""
+        self._endpoint_store.record_packet(
+            key,
+            timestamp=timestamp,
+            direction=direction,
+            payload_bytes=payload_bytes,
+        )
+
+    def endpoint_snapshot(self, *, now: float | None = None) -> dict[EndpointKey, EndpointTelemetry]:
+        """返回端点遥测快照；默认使用单调时钟。"""
+        snapshot_time = time.monotonic() if now is None else float(now)
+        return self._endpoint_store.snapshot(now=snapshot_time)
 
     def enter_focused_mode(self, pid: int | None, ip: str) -> None:
         """进入专注模式，只追踪特定PID和IP的数据包。"""
@@ -193,6 +220,7 @@ class WinDivertCaptureEngine:
         self._debug_packets_mapped = 0
         self._debug_packet_errors = 0
         self._debug_last_packet_error = ""
+        self._endpoint_store.clear()
 
         self._running.set()
 
@@ -387,6 +415,18 @@ class WinDivertCaptureEngine:
 
                             self._conn_seen_at[key] = now_ts
 
+                        self.record_endpoint_packet(
+                            EndpointKey(
+                                pid=pid,
+                                protocol=protocol,
+                                remote_ip=remote_addr,
+                                remote_port=remote_port,
+                            ),
+                            timestamp=now_ts,
+                            direction="up" if is_outbound else "down",
+                            payload_bytes=payload_len,
+                        )
+
                     if not self._use_sniff_flag:
                         handle.send(packet)
         except Exception as exc:
@@ -483,6 +523,7 @@ class WinDivertCaptureEngine:
             pid_rates=pid_rates,
             remote_rates=remote_rates,
             pid_remote_rates=pid_remote_rates,
+            endpoint_telemetry=self._endpoint_store.snapshot(now=now),
         )
 
     def health_snapshot(self) -> CaptureHealth:

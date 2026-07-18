@@ -5,6 +5,7 @@ import ctypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, Queue
 import socket
 from threading import Lock, Thread
 import time
@@ -12,8 +13,30 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .ai_analyzer import AIConfig, ReportContext, analyze_report
+from .agent_control import (
+    AgentRequestGuard,
+    AgentSessionContext,
+    CandidateSelectionController,
+    ProcessCandidate,
+    ProcessSnapshot,
+    TargetCandidate,
+    filter_deferred_agent_commands,
+    filter_current_session_update_commands,
+    parse_monitoring_options_patch,
+    rank_monitoring_interpretations,
+)
+from .ai_orchestrator import OpenAICompatibleToolAgent, should_schedule_auto_diagnosis
 from .capture import CaptureHealth, RateCounter, SampleSnapshot, WinDivertCaptureEngine
 from .charts import RealtimeChart
+from .flow_health import (
+    ApplicationHealth,
+    EndpointKey,
+    EndpointRanker,
+    EndpointTelemetry,
+    chart_latency_value,
+    evaluate_application_health,
+)
+from .mcp_tools import build_monitoring_registry
 from .probe import (
     DEFAULT_NODES,
     NodeDefinition,
@@ -26,7 +49,7 @@ from .probe import (
     pick_preferred_ip,
     resolve_host_ips,
 )
-from .system_info import format_rate_mbps, list_lan_devices, list_processes, quality_text
+from .system_info import format_rate_mbps, get_default_gateway, list_lan_devices, list_processes, quality_text
 
 
 @dataclass
@@ -41,6 +64,10 @@ class CurrentMetrics:
     ip: str
     location: str
     probe_target: str
+    application_status: str = "UNKNOWN"
+    application_stall_ms: int = 0
+    application_confidence: str = "low"
+    application_reason: str = ""
 
 
 class NetworkMonitorApp(tk.Tk):
@@ -104,6 +131,8 @@ class NetworkMonitorApp(tk.Tk):
         self.selected_lan_mac: str = ""
         self.selected_lan_type: str = ""
         self._lan_discovery_attempted = False
+        self._lan_discovery_in_progress = False
+        self._lan_discovery_result_queue: Queue[list[tuple[str, str, str]]] = Queue()
         self._process_manual_remote: dict[int, str] = {}
         self._updating_process_tree = False
         self._updating_lan_tree = False
@@ -148,6 +177,44 @@ class NetworkMonitorApp(tk.Tk):
             location="未知",
             probe_target="",
         )
+
+        # 内部 MCP/AI：后台线程只读取快照，控制操作回到 Tk 主线程执行。
+        self._mcp_snapshot_lock = Lock()
+        self._mcp_snapshot: dict[str, object] = {}
+        self._mcp_command_queue: Queue[tuple[str, dict[str, object]]] = Queue()
+        self._mcp_registry = build_monitoring_registry(
+            snapshot_provider=self._read_mcp_snapshot,
+            command_submitter=self._queue_mcp_command,
+            endpoint_probe=self._probe_mcp_endpoint,
+            process_candidate_finder=self._find_agent_process_candidates,
+            builtin_node_finder=self._find_agent_builtin_nodes,
+            hostname_resolver=self._resolve_agent_hostname,
+            gateway_provider=self._get_agent_default_gateway,
+            lan_candidate_finder=self._find_agent_lan_candidates,
+            interpretation_finder=self._find_agent_monitoring_interpretations,
+            request_id_provider=lambda: self._active_agent_request_id,
+        )
+        self._ai_diagnosis_running = False
+        self._ai_result_queue: Queue[tuple[str, str, bool]] = Queue()
+        self._agent_chat_result_queue: Queue[tuple[str, dict[str, object]]] = Queue()
+        self._last_ai_diagnosis_at = 0.0
+        self._last_ai_application_status = ""
+        self._last_ai_diagnosis_text = ""
+        self._agent_candidate_controller = CandidateSelectionController(timeout_sec=10.0)
+        self._agent_request_guard = AgentRequestGuard(timeout_sec=10.0)
+        self._agent_session = AgentSessionContext()
+        self._session_ai_report_enabled = False
+        self._active_agent_request_id: int | None = None
+        self._agent_target_candidates: list[TargetCandidate] = []
+        self._deferred_agent_commands: list[tuple[str, dict[str, object]]] = []
+        self._agent_request_in_progress = False
+        self._agent_confirmation_required = False
+        self._agent_candidate_requested = False
+        self._agent_window: tk.Toplevel | None = None
+        self._agent_transcript: tk.Text | None = None
+        self._agent_input: ttk.Entry | None = None
+        self._agent_candidate_frame: ttk.Frame | None = None
+        self._agent_countdown_var = tk.StringVar(value="")
 
         # 会话统计数据
         self._session_records: deque[dict[str, str | float | int | None]] = deque(maxlen=1800)
@@ -228,6 +295,8 @@ class NetworkMonitorApp(tk.Tk):
 
         # 进程主服务器粘性状态：用于减少"最活跃远端"频繁跳变
         self._primary_remote_state: dict[int, dict[str, object]] = {}
+        self._endpoint_ranker = EndpointRanker()
+        self._selected_endpoint_by_pid: dict[int, EndpointKey] = {}
 
         self._build_layout()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -262,6 +331,8 @@ class NetworkMonitorApp(tk.Tk):
         settings_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="设置", menu=settings_menu)
         settings_menu.add_command(label="AI 分析配置...", command=self._open_ai_settings)
+        settings_menu.add_command(label="AI 网络诊断", command=self._start_ai_network_diagnosis)
+        settings_menu.add_command(label="Agent 悬浮控制台", command=self._open_agent_console)
 
     def _load_ai_config(self) -> None:
         """从本地文件加载 AI 配置。"""
@@ -279,6 +350,7 @@ class NetworkMonitorApp(tk.Tk):
                 base_url=data.get("base_url", "https://api.openai.com/v1"),
                 model=data.get("model", "gpt-4o-mini"),
                 enabled=data.get("enabled", False),
+                auto_manage=data.get("auto_manage", False),
                 timeout=data.get("timeout", 30.0),
                 temperature=data.get("temperature", 0.3),
             )
@@ -298,6 +370,7 @@ class NetworkMonitorApp(tk.Tk):
                         "base_url": self.ai_config.base_url,
                         "model": self.ai_config.model,
                         "enabled": self.ai_config.enabled,
+                        "auto_manage": self.ai_config.auto_manage,
                         "timeout": self.ai_config.timeout,
                         "temperature": self.ai_config.temperature,
                     },
@@ -352,19 +425,26 @@ class NetworkMonitorApp(tk.Tk):
             variable=enabled_var,
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
+        auto_manage_var = tk.BooleanVar(value=self.ai_config.auto_manage)
+        ttk.Checkbutton(
+            main_frame,
+            text="AI 自动托管（监听中按状态变化和间隔重新评估端点）",
+            variable=auto_manage_var,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
         # Timeout
-        ttk.Label(main_frame, text="超时时间（秒）：").grid(row=4, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(main_frame, text="超时时间（秒）：").grid(row=5, column=0, sticky="w", pady=(0, 8))
         timeout_var = tk.StringVar(value=str(self.ai_config.timeout))
         timeout_spinbox = ttk.Spinbox(main_frame, from_=5, to=120, textvariable=timeout_var, width=10)
-        timeout_spinbox.grid(row=4, column=1, sticky="w", pady=(0, 8), padx=(10, 0))
+        timeout_spinbox.grid(row=5, column=1, sticky="w", pady=(0, 8), padx=(10, 0))
 
         # Temperature
-        ttk.Label(main_frame, text="Temperature（创造性）：").grid(row=5, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(main_frame, text="Temperature（创造性）：").grid(row=6, column=0, sticky="w", pady=(0, 8))
         temp_var = tk.StringVar(value=str(self.ai_config.temperature))
         temp_scale = ttk.Scale(main_frame, from_=0.0, to=1.0, variable=tk.DoubleVar(value=self.ai_config.temperature))
-        temp_scale.grid(row=5, column=1, sticky="ew", pady=(0, 8), padx=(10, 0))
+        temp_scale.grid(row=6, column=1, sticky="ew", pady=(0, 8), padx=(10, 0))
         temp_value_label = ttk.Label(main_frame, text=f"{self.ai_config.temperature:.2f}")
-        temp_value_label.grid(row=5, column=2, sticky="w", padx=(5, 0))
+        temp_value_label.grid(row=6, column=2, sticky="w", padx=(5, 0))
 
         def update_temp_label(*args):
             val = temp_scale.get()
@@ -373,9 +453,9 @@ class NetworkMonitorApp(tk.Tk):
         temp_scale.bind("<B1-Motion>", update_temp_label)
 
         # 预设模型按钮
-        ttk.Label(main_frame, text="快速选择：").grid(row=7, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(main_frame, text="快速选择：").grid(row=8, column=0, sticky="w", pady=(0, 8))
         preset_frame = ttk.Frame(main_frame)
-        preset_frame.grid(row=7, column=1, sticky="w", padx=(10, 0))
+        preset_frame.grid(row=8, column=1, sticky="w", padx=(10, 0))
 
         def set_preset(model_name: str, url: str):
             model_var.set(model_name)
@@ -395,18 +475,19 @@ class NetworkMonitorApp(tk.Tk):
             "• max_tokens 已自动设为 2000（适用于大部分模型）"
         )
         ttk.Label(main_frame, text=info_text, foreground="gray").grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(15, 0)
+            row=7, column=0, columnspan=3, sticky="w", pady=(15, 0)
         )
 
         # 按钮
         button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=8, column=0, columnspan=3, pady=(20, 0))
+        button_frame.grid(row=9, column=0, columnspan=3, pady=(20, 0))
 
         def on_save():
             self.ai_config.api_key = api_key_var.get().strip()
             self.ai_config.base_url = base_url_var.get().strip() or "https://api.openai.com/v1"
             self.ai_config.model = model_var.get().strip() or "gpt-4o-mini"
             self.ai_config.enabled = enabled_var.get()
+            self.ai_config.auto_manage = auto_manage_var.get()
             try:
                 self.ai_config.timeout = float(timeout_var.get())
                 self.ai_config.temperature = float(temp_scale.get())
@@ -725,9 +806,29 @@ class NetworkMonitorApp(tk.Tk):
     def _refresh_lan_devices(self, force_discover: bool = False) -> None:
         """刷新局域网设备列表。"""
         discover = force_discover or (not self._lan_discovery_attempted and not self.lan_devices)
-        self.lan_devices = list_lan_devices(force_discover=discover)
-        if discover:
-            self._lan_discovery_attempted = True
+        if self._lan_discovery_in_progress:
+            return
+        self._lan_discovery_in_progress = True
+
+        def worker() -> None:
+            devices = list_lan_devices(force_discover=discover)
+            self._lan_discovery_result_queue.put(devices)
+
+        Thread(target=worker, name="lan-discovery", daemon=True).start()
+
+    def _process_lan_discovery_results(self) -> None:
+        """在 UI 线程应用后台主动扫描结果。"""
+        try:
+            devices = self._lan_discovery_result_queue.get_nowait()
+        except Empty:
+            return
+        self._apply_lan_discovery_result(devices)
+
+    def _apply_lan_discovery_result(self, devices: list[tuple[str, str, str]]) -> None:
+        """写入一次主动发现结果并刷新设备表格。"""
+        self.lan_devices = devices
+        self._lan_discovery_in_progress = False
+        self._lan_discovery_attempted = True
         self._last_lan_refresh = time.time()
         self._render_lan_rows()
 
@@ -820,11 +921,14 @@ class NetworkMonitorApp(tk.Tk):
         self.quality_value = ttk.Label(frame, text="质量：-", style="Sub.TLabel")
         self.quality_value.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
+        self.application_health_value = ttk.Label(frame, text="应用流：-", style="Sub.TLabel")
+        self.application_health_value.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
         ttk.Label(frame, text="网络强度：", style="Sub.TLabel").grid(row=4, column=2, sticky="e", pady=(6, 0))
         self.strength_canvas = tk.Canvas(frame, width=160, height=28, highlightthickness=0, bg=self.cget("bg"))
         self.strength_canvas.grid(row=4, column=3, sticky="w", pady=(6, 0))
         self.strength_text = ttk.Label(frame, text="1/5（极弱）", style="Sub.TLabel")
-        self.strength_text.grid(row=5, column=3, sticky="w")
+        self.strength_text.grid(row=6, column=3, sticky="w")
 
         for col in range(4):
             frame.columnconfigure(col, weight=1)
@@ -834,8 +938,23 @@ class NetworkMonitorApp(tk.Tk):
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True, pady=(8, 0))
 
-        charts_area = ttk.Frame(frame)
-        charts_area.pack(fill="both", expand=True)
+        viewport = tk.Canvas(frame, highlightthickness=0, bg=self.cget("bg"))
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=viewport.yview)
+        viewport.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        viewport.pack(side="left", fill="both", expand=True)
+
+        charts_area = ttk.Frame(viewport)
+        chart_window = viewport.create_window((0, 0), window=charts_area, anchor="nw")
+
+        def update_scroll_region(_event: tk.Event) -> None:
+            viewport.configure(scrollregion=viewport.bbox("all"))
+
+        def resize_chart_area(event: tk.Event) -> None:
+            viewport.itemconfigure(chart_window, width=event.width)
+
+        charts_area.bind("<Configure>", update_scroll_region)
+        viewport.bind("<Configure>", resize_chart_area)
 
         self.throughput_chart = RealtimeChart(
             charts_area,
@@ -866,7 +985,7 @@ class NetworkMonitorApp(tk.Tk):
         self.loss_chart.pack(fill="both", expand=True)
 
         # 折线图下方：网络波动统计
-        stat_frame = ttk.LabelFrame(frame, text="网络波动统计", padding=8)
+        stat_frame = ttk.LabelFrame(charts_area, text="网络波动统计", padding=8)
         stat_frame.pack(fill="x", pady=(8, 0))
 
         self.high_latency_var = tk.StringVar(value="高延迟帧率：0.00% | 发生时间：- | 持续时长：0秒")
@@ -882,6 +1001,818 @@ class NetworkMonitorApp(tk.Tk):
         ttk.Label(stat_frame, textvariable=self.loss_event_var, style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
         ttk.Label(stat_frame, textvariable=self.unavailable_var, style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
         ttk.Label(stat_frame, textvariable=self.reconnect_var, style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+
+    def _read_mcp_snapshot(self) -> dict[str, object]:
+        """为后台 AI 返回不可变的监控快照副本。"""
+        with self._mcp_snapshot_lock:
+            snapshot = dict(self._mcp_snapshot)
+            for key in ("metrics", "capture_health", "application_health"):
+                value = snapshot.get(key)
+                if isinstance(value, dict):
+                    snapshot[key] = dict(value)
+            for key in ("endpoints", "lan_devices"):
+                value = snapshot.get(key)
+                if isinstance(value, list):
+                    snapshot[key] = [dict(item) if isinstance(item, dict) else item for item in value]
+            return snapshot
+
+    def _queue_mcp_command(self, name: str, arguments: dict[str, object]) -> None:
+        """从 AI 工具线程投递受控命令，禁止直接调用 Tk 控件。"""
+        self._mcp_command_queue.put((name, dict(arguments)))
+
+    @staticmethod
+    def _probe_mcp_endpoint(endpoint: str) -> dict[str, object]:
+        """供 AI 工具调用的单端点路径探测，不访问 Tkinter 状态。"""
+        result = ping_once(endpoint)
+        return {
+            "endpoint": endpoint,
+            "latency_ms": result.latency_ms,
+            "loss_pct": result.loss_pct,
+            "success": result.success,
+        }
+
+    def _find_agent_process_candidates(self, query: str) -> list[dict[str, object]]:
+        """从已发布快照构建候选，并请求 UI 显示确认列表。"""
+        payload = self._find_agent_process_candidates_without_queue(query)
+        self._queue_mcp_command(
+            "show_process_candidates",
+            {"query": query, "candidates": payload, "agent_request_id": self._active_agent_request_id},
+        )
+        return payload
+
+    def _find_agent_process_candidates_without_queue(self, query: str) -> list[dict[str, object]]:
+        """仅从快照构建进程候选，供含义判断阶段使用。"""
+        snapshot = self._read_mcp_snapshot()
+        raw_processes = snapshot.get("processes", [])
+        process_snapshots: list[ProcessSnapshot] = []
+        for item in raw_processes if isinstance(raw_processes, list) else []:
+            if not isinstance(item, dict):
+                continue
+            process_snapshots.append(
+                ProcessSnapshot(
+                    pid=self._to_int(item.get("pid")),
+                    name=str(item.get("name") or ""),
+                    total_bps=self._to_float(item.get("total_bps")),
+                    active_endpoint_count=self._to_int(item.get("active_endpoint_count")),
+                )
+            )
+
+        controller = CandidateSelectionController(timeout_sec=10.0)
+        candidates = controller.begin(query, process_snapshots, now=time.time())
+        payload = [
+            {
+                "pid": item.pid,
+                "name": item.name,
+                "total_bps": item.total_bps,
+                "active_endpoint_count": item.active_endpoint_count,
+                "score": item.score,
+            }
+            for item in candidates
+        ]
+        return payload
+
+    def _find_agent_builtin_nodes(self, query: str) -> list[dict[str, object]]:
+        candidates = self._find_agent_builtin_nodes_without_queue(query)
+        self._queue_agent_target_candidates(
+            "节点候选",
+            [
+                {
+                    "kind": "node",
+                    "identifier": str(item["name"]),
+                    "label": f"{item['name']} ({item['host']})",
+                    "score": item["score"],
+                    "reason": str(item["category"]),
+                }
+                for item in candidates
+            ],
+        )
+        return candidates
+
+    @staticmethod
+    def _find_agent_builtin_nodes_without_queue(query: str) -> list[dict[str, object]]:
+        normalized = query.casefold().replace(" ", "")
+        candidates: list[dict[str, object]] = []
+        for node in DEFAULT_NODES:
+            searchable = f"{node.name}{node.category}{node.host}".casefold().replace(" ", "")
+            if normalized and normalized not in searchable:
+                continue
+            score = 100.0 if normalized in node.name.casefold().replace(" ", "") else 75.0
+            candidates.append({"name": node.name, "host": node.host, "category": node.category, "score": score})
+        candidates.sort(key=lambda item: float(item["score"]), reverse=True)
+        return candidates
+
+    def _find_agent_monitoring_interpretations(self, query: str) -> list[dict[str, object]]:
+        nodes = self._find_agent_builtin_nodes_without_queue(query)
+        matching_processes = self._find_agent_process_candidates_without_queue(query)
+        candidates = rank_monitoring_interpretations(
+            query,
+            builtin_nodes=nodes,
+            process_count=len(matching_processes),
+        )
+        self._queue_agent_target_candidates(
+            "目标含义候选",
+            [
+                {
+                    "kind": item.kind,
+                    "identifier": item.identifier,
+                    "label": item.label,
+                    "score": item.score,
+                    "reason": item.reason,
+                }
+                for item in candidates
+            ],
+        )
+        return [
+            {
+                "kind": item.kind,
+                "identifier": item.identifier,
+                "label": item.label,
+                "score": item.score,
+                "reason": item.reason,
+            }
+            for item in candidates
+        ]
+
+    def _resolve_agent_hostname(self, hostname: str) -> dict[str, object]:
+        normalized = hostname.strip().casefold()
+        ips = sorted(resolve_host_ips(normalized))
+        if ips:
+            self._queue_agent_target_candidates(
+                "域名候选",
+                [{"kind": "custom", "identifier": normalized, "label": normalized, "score": 100.0, "reason": f"DNS 已验证: {ips[0]}"}],
+            )
+        return {"hostname": normalized, "ips": ips}
+
+    @staticmethod
+    def _get_agent_default_gateway() -> dict[str, object]:
+        return {"ip": get_default_gateway()}
+
+    def _find_agent_lan_candidates(self, query: str) -> list[dict[str, object]]:
+        normalized = query.casefold()
+        gateway = get_default_gateway()
+        candidates: list[dict[str, object]] = []
+        for ip, mac, device_type in self.lan_devices:
+            searchable = f"{ip} {device_type}".casefold()
+            is_router = ip == gateway or "路由" in device_type or "网关" in device_type
+            if normalized and normalized not in searchable and not ("路由" in normalized and is_router):
+                continue
+            score = 100.0 if ip == gateway else (90.0 if is_router else 40.0)
+            candidates.append({"ip": ip, "mac": mac, "type": device_type, "score": score})
+        if gateway and not any(item["ip"] == gateway for item in candidates):
+            candidates.append({"ip": gateway, "mac": "--", "type": "网关/路由器", "score": 100.0})
+        candidates.sort(key=lambda item: float(item["score"]), reverse=True)
+        self._queue_agent_target_candidates(
+            "局域网候选",
+            [
+                {
+                    "kind": "lan",
+                    "identifier": str(item["ip"]),
+                    "label": f"{item['ip']} ({item['type']})",
+                    "score": item["score"],
+                    "reason": "默认网关优先" if item["ip"] == gateway else str(item["type"]),
+                }
+                for item in candidates
+            ],
+        )
+        return candidates
+
+    def _queue_agent_target_candidates(self, title: str, candidates: list[dict[str, object]]) -> None:
+        request_id = self._active_agent_request_id
+        if request_id is None:
+            return
+        self._queue_mcp_command(
+            "show_target_candidates",
+            {"title": title, "candidates": candidates, "agent_request_id": request_id},
+        )
+
+    def _publish_mcp_snapshot(self, metrics: CurrentMetrics) -> None:
+        """由 UI 线程发布供 AI 读取的单帧数据。"""
+        health = self.capture.health_snapshot()
+        endpoints = []
+        for key, telemetry in self._last_snapshot.endpoint_telemetry.items():
+            endpoints.append(
+                {
+                    "pid": key.pid,
+                    "protocol": key.protocol,
+                    "remote_ip": key.remote_ip,
+                    "remote_port": key.remote_port,
+                    "packet_count": telemetry.packet_count,
+                    "up_bytes": telemetry.up_bytes,
+                    "down_bytes": telemetry.down_bytes,
+                    "last_packet_gap_sec": telemetry.last_packet_gap_sec,
+                    "max_packet_gap_sec": telemetry.max_packet_gap_sec,
+                    "last_down_seen": telemetry.last_down_seen,
+                }
+            )
+
+        processes = []
+        for pid, name in self.processes:
+            rate = self._last_snapshot.pid_rates.get(pid, RateCounter())
+            active_endpoint_count = sum(
+                1 for key in self._last_snapshot.endpoint_telemetry if key.pid == pid
+            )
+            processes.append(
+                {
+                    "pid": pid,
+                    "name": name,
+                    "total_bps": max(rate.up_bps + rate.down_bps, 0.0),
+                    "active_endpoint_count": active_endpoint_count,
+                }
+            )
+
+        snapshot = {
+            "metrics": {
+                "target": metrics.target_text,
+                "path_rtt_ms": metrics.latency_ms,
+                "loss_pct": metrics.loss_pct,
+                "application_status": metrics.application_status,
+                "application_stall_ms": metrics.application_stall_ms,
+                "application_confidence": metrics.application_confidence,
+                "application_reason": metrics.application_reason,
+            },
+            "capture_health": {
+                "running": health.running,
+                "packet_errors": health.packet_errors,
+                "packets_seen": health.packets_seen,
+                "packets_mapped": health.packets_mapped,
+                "supports_flow": health.supports_flow,
+            },
+            "application_health": {
+                "status": metrics.application_status,
+                "stall_ms": metrics.application_stall_ms,
+                "confidence": metrics.application_confidence,
+                "reason": metrics.application_reason,
+            },
+            "endpoints": endpoints,
+            "processes": processes,
+            "lan_devices": [
+                {"ip": ip, "mac": mac, "type": device_type}
+                for ip, mac, device_type in self.lan_devices
+            ],
+        }
+        with self._mcp_snapshot_lock:
+            self._mcp_snapshot = snapshot
+
+    def _process_mcp_commands(self) -> None:
+        """在 Tk 主线程执行来自 AI 的白名单命令。"""
+        for _ in range(8):
+            try:
+                name, arguments = self._mcp_command_queue.get_nowait()
+            except Empty:
+                return
+
+            if name == "show_process_candidates":
+                self._agent_request_guard.expect_candidates(self._to_int(arguments.get("agent_request_id")))
+                self._show_agent_process_candidates(arguments)
+            elif name == "show_target_candidates":
+                self._agent_request_guard.expect_candidates(self._to_int(arguments.get("agent_request_id")))
+                self._show_agent_target_candidates(arguments)
+            elif self._defer_agent_command_if_needed(name, arguments):
+                continue
+            elif name == "start_monitoring":
+                self._start_monitoring()
+            elif name in {"pause_monitoring", "resume_monitoring"}:
+                self._toggle_pause_monitoring()
+            elif name == "stop_monitoring":
+                self._stop_monitoring()
+            elif name == "scan_lan":
+                self._refresh_lan_devices(force_discover=True)
+            elif name == "configure_monitoring":
+                if "duration_minutes" in arguments:
+                    duration = max(self._to_int(arguments.get("duration_minutes")), 1)
+                    self.enable_timer_var.set(True)
+                    self.duration_value_var.set(str(duration))
+                    self.duration_unit_var.set("分钟")
+                    self._agent_session.update_monitoring_options(duration_minutes=duration)
+                    if self.monitor_state in {"running", "paused"}:
+                        self._session_total_seconds = duration * 60
+                        self._session_active_seconds = 0
+                        self._update_timer_labels()
+                if "enable_ai_report" in arguments:
+                    self._session_ai_report_enabled = bool(arguments.get("enable_ai_report"))
+                    self._agent_session.update_monitoring_options(
+                        enable_ai_report=self._session_ai_report_enabled
+                    )
+            elif name == "select_process":
+                if self._agent_confirmation_required:
+                    self._deferred_agent_commands.append((name, arguments))
+                    continue
+                pid = self._to_int(arguments.get("pid"))
+                if pid in self.process_by_pid:
+                    self.selected_pid = pid
+                    self.mode_var.set("process")
+                    self._switch_to_process()
+                    self._on_target_switched(self._build_target_key("process", str(pid)))
+            elif name == "select_endpoint":
+                pid = self._to_int(arguments.get("pid"))
+                endpoint = str(arguments.get("endpoint") or "").strip()
+                if pid in self.process_by_pid and self._is_ip_address(endpoint):
+                    self._process_manual_remote[pid] = endpoint
+                    self.selected_pid = pid
+                    self.mode_var.set("process")
+                    self._switch_to_process()
+                    self._on_target_switched(self._build_target_key("process", str(pid)))
+            elif name == "select_builtin_node":
+                node = self._find_node(str(arguments.get("name") or ""))
+                if node is not None:
+                    self.selected_node_name = node.name
+                    self.mode_var.set("node")
+                    self._active_source = "node"
+                    self._on_target_switched(self._build_target_key("node", node.name))
+            elif name == "select_custom_target":
+                target = str(arguments.get("target") or "").strip()
+                if target:
+                    self.applied_custom_target = target
+                    self.custom_target_var.set(target)
+                    self.mode_var.set("custom")
+                    self._switch_to_custom()
+                    self._on_target_switched(self._build_target_key("custom", target))
+            elif name == "select_lan_device":
+                ip = str(arguments.get("ip") or "").strip()
+                match = next((item for item in self.lan_devices if item[0] == ip), None)
+                if match is not None:
+                    self.selected_lan_ip, self.selected_lan_mac, self.selected_lan_type = match
+                    self.mode_var.set("lan")
+                    self._switch_to_lan()
+                    self._on_target_switched(self._build_target_key("lan", ip))
+
+    def _defer_agent_command_if_needed(self, name: str, arguments: dict[str, object]) -> bool:
+        request_id = self._to_int(arguments.get("agent_request_id"))
+        if not request_id:
+            return False
+        if request_id != self._agent_request_guard.active_request_id:
+            return True
+        deferred_names = {
+            "start_monitoring", "pause_monitoring", "resume_monitoring", "stop_monitoring",
+            "scan_lan", "configure_monitoring", "select_process", "select_endpoint",
+            "select_builtin_node", "select_custom_target", "select_lan_device",
+        }
+        if name in deferred_names:
+            self._agent_request_guard.defer_command(request_id, name, arguments)
+            return True
+        return False
+
+    def _show_agent_process_candidates(self, arguments: dict[str, object]) -> None:
+        """在悬浮控制台展示模型请求的进程候选，开始 10 秒确认。"""
+        self._agent_candidate_requested = True
+        raw_candidates = arguments.get("candidates", [])
+        candidates: list[ProcessCandidate] = []
+        for item in raw_candidates if isinstance(raw_candidates, list) else []:
+            if not isinstance(item, dict):
+                continue
+            candidates.append(
+                ProcessCandidate(
+                    pid=self._to_int(item.get("pid")),
+                    name=str(item.get("name") or ""),
+                    total_bps=self._to_float(item.get("total_bps")),
+                    active_endpoint_count=self._to_int(item.get("active_endpoint_count")),
+                    score=self._to_float(item.get("score")),
+                )
+            )
+
+        self._show_agent_target_candidates(
+            {
+                "title": "进程候选",
+                "agent_request_id": arguments.get("agent_request_id"),
+                "candidates": [
+                    {
+                        "kind": "process",
+                        "identifier": str(item.pid),
+                        "label": f"{item.name}  PID {item.pid}",
+                        "score": item.score,
+                        "reason": f"端点 {item.active_endpoint_count}，{format_rate_mbps(item.total_bps)}",
+                    }
+                    for item in candidates
+                ],
+            }
+        )
+
+    def _show_agent_target_candidates(self, arguments: dict[str, object]) -> None:
+        request_id = self._to_int(arguments.get("agent_request_id"))
+        if request_id != self._agent_request_guard.active_request_id:
+            return
+        raw_candidates = arguments.get("candidates", [])
+        candidates: list[TargetCandidate] = []
+        for item in raw_candidates if isinstance(raw_candidates, list) else []:
+            if not isinstance(item, dict):
+                continue
+            identifier = str(item.get("identifier") or "").strip()
+            kind = str(item.get("kind") or "").strip()
+            if identifier and kind:
+                candidates.append(
+                    TargetCandidate(
+                        kind=kind,
+                        identifier=identifier,
+                        label=str(item.get("label") or identifier),
+                        score=self._to_float(item.get("score")),
+                        reason=str(item.get("reason") or ""),
+                    )
+                )
+        selected = self._agent_request_guard.set_candidates(request_id, candidates, now=time.time())
+        if not selected:
+            self._agent_confirmation_required = False
+            self._active_agent_request_id = None
+            self._append_agent_message("系统", "未找到可验证的目标，已取消本次操作。")
+            return
+        self._agent_target_candidates = selected
+        self._append_agent_message("系统", f"{arguments.get('title') or '目标候选'}：10 秒后将自动执行评分最高的计划。")
+        self._render_agent_target_candidates(selected)
+
+    def _render_agent_target_candidates(self, candidates: list[TargetCandidate]) -> None:
+        if self._agent_candidate_frame is None or not self._agent_candidate_frame.winfo_exists():
+            return
+        for child in self._agent_candidate_frame.winfo_children():
+            child.destroy()
+        for candidate in candidates:
+            reason = f" | {candidate.reason}" if candidate.reason else ""
+            ttk.Button(
+                self._agent_candidate_frame,
+                text=f"{candidate.label} | 评分 {candidate.score:.0f}{reason}",
+                command=lambda item=candidate: self._select_agent_target(item.identifier),
+            ).pack(fill="x", pady=2)
+
+    def _select_agent_target(self, identifier: str) -> None:
+        request_id = self._active_agent_request_id
+        if request_id is None:
+            return
+        selected = self._agent_request_guard.select(request_id, identifier)
+        if selected is not None:
+            self._apply_agent_target(request_id, selected, automatic=False)
+
+    def _apply_agent_candidate(self, candidate: ProcessCandidate, *, automatic: bool) -> None:
+        """应用用户或倒计时选择的进程，并继续被延后的监控命令。"""
+        if candidate.pid not in self.process_by_pid:
+            self._append_agent_message("系统", f"候选 PID {candidate.pid} 已退出，已取消本次操作。")
+            self._deferred_agent_commands.clear()
+            return
+
+        self.selected_pid = candidate.pid
+        self.mode_var.set("process")
+        self._switch_to_process()
+        self._on_target_switched(self._build_target_key("process", str(candidate.pid)))
+        mode_text = "自动选择" if automatic else "已选择"
+        self._append_agent_message("系统", f"{mode_text} {candidate.name} (PID {candidate.pid})。")
+        self._clear_agent_candidates()
+        self._agent_confirmation_required = False
+
+        deferred = list(self._deferred_agent_commands)
+        self._deferred_agent_commands.clear()
+        for name, arguments in deferred:
+            self._mcp_command_queue.put((name, arguments))
+
+    def _resolve_agent_candidate_timeout(self) -> None:
+        """每秒检查候选倒计时并自动应用最优候选。"""
+        request_id = self._active_agent_request_id
+        selected = self._agent_request_guard.resolve(now=time.time())
+        if selected is not None and request_id is not None:
+            self._apply_agent_target(request_id, selected, automatic=True)
+        elif self._agent_request_guard.pending:
+            self._agent_countdown_var.set(
+                f"将在 {self._agent_request_guard.remaining_seconds(now=time.time())} 秒后自动执行最高评分计划"
+            )
+
+    def _apply_agent_target(self, request_id: int, candidate: TargetCandidate, *, automatic: bool) -> None:
+        mode_text = "自动执行" if automatic else "已选择"
+        self._append_agent_message("系统", f"{mode_text}：{candidate.label}。")
+        self._clear_agent_candidates()
+        self._agent_confirmation_required = False
+        self._agent_target_candidates = []
+
+        if candidate.kind != "process_lookup":
+            self._agent_session.select_target(candidate)
+            self.enable_timer_var.set(False)
+            self._session_ai_report_enabled = False
+
+        if candidate.kind == "process_lookup":
+            self._agent_request_guard.expect_candidates(request_id)
+            process_candidates = self._find_agent_process_candidates_without_queue(candidate.identifier)
+            self._show_agent_process_candidates(
+                {
+                    "title": "进程候选",
+                    "agent_request_id": request_id,
+                    "candidates": process_candidates,
+                }
+            )
+            return
+
+        target_command = {
+            "process": ("select_process", {"pid": self._to_int(candidate.identifier)}),
+            "node": ("select_builtin_node", {"name": candidate.identifier}),
+            "custom": ("select_custom_target", {"target": candidate.identifier}),
+            "lan": ("select_lan_device", {"ip": candidate.identifier}),
+        }.get(candidate.kind)
+        commands = filter_deferred_agent_commands(self._agent_request_guard.release_commands(request_id))
+        self._active_agent_request_id = None
+        if target_command is not None:
+            commands.insert(0, target_command)
+        if candidate.kind != "process_lookup" and not any(name == "start_monitoring" for name, _args in commands):
+            commands.append(("start_monitoring", {}))
+        for name, arguments in commands:
+            payload = dict(arguments)
+            payload.pop("agent_request_id", None)
+            self._mcp_command_queue.put((name, payload))
+
+    def _start_ai_network_diagnosis(self, interactive: bool = True) -> None:
+        """在后台调用 OpenAI 兼容模型执行受控网络诊断。"""
+        if self._ai_diagnosis_running:
+            if interactive:
+                messagebox.showinfo("AI 网络诊断", "AI 网络诊断正在进行中。")
+            return
+        if not self.ai_config.enabled:
+            if interactive:
+                messagebox.showwarning("AI 网络诊断", "请先在 AI 分析配置中启用 AI。")
+            return
+
+        self._ai_diagnosis_running = True
+        self._last_ai_diagnosis_at = time.time()
+        self._last_ai_application_status = self._last_metrics.application_status
+        prompt = (
+            "你是网络诊断代理。必须先读取当前指标、应用流健康状态和活动端点，"
+            "可对少量候选端点调用路径探测以比较 RTT 和丢包，再判断最可能的游戏数据面端点与问题原因。不要执行未提供的工具，"
+            "输出路径 RTT、应用流状态、置信度和可操作建议。"
+        )
+
+        def worker() -> None:
+            result = OpenAICompatibleToolAgent(self.ai_config, self._mcp_registry).run(prompt)
+            self._ai_result_queue.put((result.text, result.error, interactive))
+
+        Thread(target=worker, name="ai-network-diagnosis", daemon=True).start()
+
+    def _finish_ai_network_diagnosis(self, text: str, error: str, *, interactive: bool) -> None:
+        self._ai_diagnosis_running = False
+        if error:
+            if interactive:
+                messagebox.showerror("AI 网络诊断失败", error)
+            return
+        self._last_ai_diagnosis_text = text
+        if interactive:
+            messagebox.showinfo("AI 网络诊断", text or "模型未返回诊断内容。")
+
+    def _process_ai_results(self) -> None:
+        """在 UI 线程显示后台 AI 诊断结果。"""
+        try:
+            text, error, interactive = self._ai_result_queue.get_nowait()
+        except Empty:
+            return
+        self._finish_ai_network_diagnosis(text, error, interactive=interactive)
+
+    def _open_agent_console(self) -> None:
+        """打开单例的受限 Agent 悬浮控制台。"""
+        if self._agent_window is not None and self._agent_window.winfo_exists():
+            self._agent_window.deiconify()
+            self._agent_window.lift()
+            return
+
+        window = tk.Toplevel(self)
+        window.title("Agent 悬浮控制台")
+        window.geometry("500x520")
+        window.minsize(400, 360)
+        window.attributes("-topmost", True)
+        window.protocol("WM_DELETE_WINDOW", window.withdraw)
+        self._agent_window = window
+
+        frame = ttk.Frame(window, padding=10)
+        frame.pack(fill="both", expand=True)
+        transcript = tk.Text(frame, height=16, wrap="word", state="disabled")
+        transcript.pack(fill="both", expand=True)
+        self._agent_transcript = transcript
+        self._agent_candidate_frame = ttk.Frame(frame)
+        self._agent_candidate_frame.pack(fill="x", pady=(8, 0))
+        ttk.Label(frame, textvariable=self._agent_countdown_var, style="Sub.TLabel").pack(anchor="w", pady=(4, 0))
+
+        input_row = ttk.Frame(frame)
+        input_row.pack(fill="x", pady=(8, 0))
+        entry = ttk.Entry(input_row)
+        entry.pack(side="left", fill="x", expand=True)
+        entry.bind("<Return>", lambda _event: self._send_agent_message())
+        self._agent_input = entry
+        ttk.Button(input_row, text="发送", command=self._send_agent_message).pack(side="left", padx=(6, 0))
+        ttk.Button(input_row, text="取消选择", command=self._cancel_agent_candidate).pack(side="left", padx=(6, 0))
+        self._append_agent_message("系统", "我是受限 Agent，只能调用本应用提供的监控工具。")
+        entry.focus_set()
+
+    def _append_agent_message(self, sender: str, text: str) -> None:
+        if self._agent_transcript is None or not self._agent_transcript.winfo_exists():
+            return
+        self._agent_transcript.configure(state="normal")
+        self._agent_transcript.insert("end", f"{sender}：{text}\n\n")
+        self._agent_transcript.see("end")
+        self._agent_transcript.configure(state="disabled")
+
+    def _render_agent_candidates(self, candidates: list[ProcessCandidate]) -> None:
+        if self._agent_candidate_frame is None or not self._agent_candidate_frame.winfo_exists():
+            return
+        for child in self._agent_candidate_frame.winfo_children():
+            child.destroy()
+        for candidate in candidates:
+            label = (
+                f"{candidate.name}  PID {candidate.pid}  "
+                f"端点 {candidate.active_endpoint_count}  {format_rate_mbps(candidate.total_bps)}"
+            )
+            ttk.Button(
+                self._agent_candidate_frame,
+                text=label,
+                command=lambda item=candidate: self._select_agent_candidate(item.pid),
+            ).pack(fill="x", pady=2)
+
+    def _clear_agent_candidates(self) -> None:
+        self._agent_countdown_var.set("")
+        if self._agent_candidate_frame is not None and self._agent_candidate_frame.winfo_exists():
+            for child in self._agent_candidate_frame.winfo_children():
+                child.destroy()
+
+    def _select_agent_candidate(self, pid: int) -> None:
+        selected = self._agent_candidate_controller.select(pid)
+        if selected is not None:
+            self._apply_agent_candidate(selected, automatic=False)
+
+    def _cancel_agent_candidate(self) -> None:
+        request_id = self._active_agent_request_id
+        if request_id is not None:
+            self._agent_request_guard.cancel(request_id)
+        self._active_agent_request_id = None
+        self._agent_confirmation_required = False
+        self._deferred_agent_commands.clear()
+        self._clear_agent_candidates()
+        self._append_agent_message("系统", "已取消本次候选选择和延后操作。")
+
+    def _send_agent_message(self) -> None:
+        if self._agent_input is None:
+            return
+        text = self._agent_input.get().strip()
+        if not text:
+            return
+        option_patch = parse_monitoring_options_patch(text)
+        if option_patch and self._active_agent_request_id is not None and (
+            self._agent_request_guard.pending or self._agent_request_guard.awaiting_candidates
+        ):
+            self._agent_input.delete(0, "end")
+            self._append_agent_message("你", text)
+            self._agent_request_guard.defer_command(
+                self._active_agent_request_id,
+                "configure_monitoring",
+                option_patch,
+            )
+            self._append_agent_message("系统", "已将时长和报告设置合并到当前待执行计划。")
+            return
+        if option_patch and (self._agent_session.has_target or self.monitor_state in {"running", "paused"}):
+            self._agent_input.delete(0, "end")
+            self._append_agent_message("你", text)
+            self._start_agent_session_update(option_patch)
+            return
+        if self._agent_request_in_progress or self._agent_confirmation_required:
+            self._append_agent_message("系统", "当前请求仍在处理或等待候选确认，请先选择或取消。")
+            return
+        if not self.ai_config.enabled:
+            self._append_agent_message("系统", "请先在 AI 分析配置中启用支持 tool_calls 的模型。")
+            return
+        self._agent_input.delete(0, "end")
+        self._append_agent_message("你", text)
+        request_id = self._agent_request_guard.begin(now=time.time())
+        if request_id is None:
+            self._append_agent_message("系统", "当前请求尚未完成，请先等待、选择或取消。")
+            return
+        self._active_agent_request_id = request_id
+        self._agent_request_in_progress = True
+        self._agent_confirmation_required = True
+        self._agent_candidate_requested = False
+        self._append_agent_message("系统", "已接收，正在分析目标并准备受限执行计划。")
+        prompt = (
+            "你是本应用的受限规划型网络监控 Agent。只能使用提供的工具，不得声称拥有文件、Shell、"
+            "其他应用或系统控制权限。对于“网易游戏”这类可能表示进程或服务节点的泛称，必须先调用 "
+            "find_monitoring_interpretations，让应用展示含义候选；不得仅因出现“游戏”就调用 find_process_candidates。"
+            "路由器或设备先查询网关和局域网候选；明确说“节点”时使用节点查询；品牌或网站可提出候选域名，"
+            "但必须用 resolve_hostname 验证后才可监听。候选和计划会由应用展示，10 秒后自动执行最高评分项。"
+            "用户未明确时长时，默认持续监听到手动结束；未明确报告时，默认不生成 AI 报告。"
+            "目标选择完成后必须调用 start_monitoring，不得因缺少时长或报告而等待用户补充。"
+            "后续只包含时长或报告的消息由应用合并到当前监听会话。"
+            "用户请求如下：\n"
+            f"{text}\n\n"
+            "对于监听任务，先调用适当的发现工具；只有用户明确说出时长或报告时才调用 configure_monitoring，"
+            "再选择目标和 start_monitoring；"
+            "所有变更命令会被应用延后，直到候选自动或手动选择后执行。"
+        )
+
+        def worker() -> None:
+            def publish(name: str, payload: dict[str, object]) -> None:
+                self._agent_chat_result_queue.put((name, payload))
+
+            result = OpenAICompatibleToolAgent(
+                self.ai_config,
+                self._mcp_registry,
+                stream_request_fn=OpenAICompatibleToolAgent._request_streaming_chat_completion,
+            ).run(prompt, event_callback=publish)
+            if result.error:
+                publish("error", {"message": result.error})
+
+        Thread(target=worker, name="agent-console", daemon=True).start()
+
+    def _start_agent_session_update(self, option_patch: dict[str, object]) -> None:
+        """把后续时长或报告语句合并到当前监听任务，而非重新理解目标。"""
+        request_id = self._agent_request_guard.begin(now=time.time())
+        if request_id is None:
+            self._append_agent_message("系统", "当前请求尚未完成，请先等待、选择或取消。")
+            return
+        self._active_agent_request_id = request_id
+        self._agent_confirmation_required = True
+        self._agent_request_guard.defer_command(request_id, "configure_monitoring", option_patch)
+        target_label = self._agent_session.target_label or self._last_metrics.target_text or "当前监听会话"
+        detail_parts = []
+        if "duration_minutes" in option_patch:
+            detail_parts.append(f"定时 {option_patch['duration_minutes']} 分钟")
+        if "enable_ai_report" in option_patch:
+            detail_parts.append("生成 AI 报告" if option_patch["enable_ai_report"] else "不生成 AI 报告")
+        self._show_agent_target_candidates(
+            {
+                "title": "当前监听更新计划",
+                "agent_request_id": request_id,
+                "candidates": [
+                    {
+                        "kind": "current",
+                        "identifier": "current",
+                        "label": f"更新 {target_label}",
+                        "score": 100.0,
+                        "reason": "，".join(detail_parts),
+                    }
+                ],
+            }
+        )
+
+    def _process_agent_chat_results(self) -> None:
+        for _ in range(24):
+            try:
+                name, payload = self._agent_chat_result_queue.get_nowait()
+            except Empty:
+                return
+            if name == "request_started":
+                self._append_agent_message("系统", str(payload.get("message") or "正在等待模型响应"))
+            elif name == "tool_started":
+                self._append_agent_message("系统", f"正在调用工具：{payload.get('name') or '未知工具'}")
+            elif name == "tool_completed":
+                self._append_agent_message("系统", f"工具完成：{payload.get('name') or '未知工具'}")
+            elif name == "text_delta":
+                self._append_agent_stream_delta(str(payload.get("text") or ""))
+            elif name == "error":
+                self._agent_request_in_progress = False
+                self._append_agent_message("Agent", str(payload.get("message") or "请求失败"))
+                request_id = self._active_agent_request_id
+                if request_id is not None:
+                    self._agent_request_guard.cancel(request_id)
+                    self._active_agent_request_id = None
+                self._agent_confirmation_required = False
+                self._clear_agent_candidates()
+            elif name == "completed":
+                self._agent_request_in_progress = False
+                request_id = self._active_agent_request_id
+                if (
+                    request_id is not None
+                    and not self._agent_request_guard.pending
+                    and not self._agent_request_guard.awaiting_candidates
+                    and self._agent_request_guard.has_deferred_commands(request_id)
+                ):
+                    self._show_agent_target_candidates(
+                        {
+                            "title": "当前会话操作计划",
+                            "agent_request_id": request_id,
+                            "candidates": [
+                                {
+                                    "kind": "current",
+                                    "identifier": "current",
+                                    "label": "对当前监听会话执行操作",
+                                    "score": 100.0,
+                                    "reason": "不切换监听目标",
+                                }
+                            ],
+                        }
+                    )
+                if not self._agent_request_guard.pending and not self._agent_request_guard.awaiting_candidates:
+                    self._agent_confirmation_required = False
+                    request_id = self._active_agent_request_id
+                    if request_id is not None:
+                        self._agent_request_guard.cancel(request_id)
+                        self._active_agent_request_id = None
+
+    def _append_agent_stream_delta(self, text: str) -> None:
+        if not text or self._agent_transcript is None or not self._agent_transcript.winfo_exists():
+            return
+        self._agent_transcript.configure(state="normal")
+        self._agent_transcript.insert("end", text)
+        self._agent_transcript.see("end")
+        self._agent_transcript.configure(state="disabled")
+
+    def _maybe_run_auto_ai_diagnosis(self) -> None:
+        """在监听会话中按状态变化或最小间隔触发后台 AI 评估。"""
+        if should_schedule_auto_diagnosis(
+            enabled=self.ai_config.enabled,
+            auto_manage=self.ai_config.auto_manage,
+            monitoring=self.monitor_state == "running",
+            running=self._ai_diagnosis_running,
+            now=time.time(),
+            last_run_at=self._last_ai_diagnosis_at,
+            status=self._last_metrics.application_status,
+            last_status=self._last_ai_application_status,
+        ):
+            self._start_ai_network_diagnosis(interactive=False)
 
     def _start_services(self) -> None:
         """启动后台服务线程。"""
@@ -904,6 +1835,11 @@ class NetworkMonitorApp(tk.Tk):
 
     def _tick(self) -> None:
         """每秒 UI 主循环。"""
+        self._process_mcp_commands()
+        self._process_lan_discovery_results()
+        self._process_ai_results()
+        self._process_agent_chat_results()
+        self._resolve_agent_candidate_timeout()
         try:
             self._last_snapshot = self.capture.sample()
         except Exception:
@@ -952,6 +1888,8 @@ class NetworkMonitorApp(tk.Tk):
                 if self._session_total_seconds > 0 and self._session_active_seconds >= self._session_total_seconds:
                     self._stop_monitoring(auto=True)
 
+        self._publish_mcp_snapshot(self._last_metrics)
+        self._maybe_run_auto_ai_diagnosis()
         self.after(1000, self._tick)
 
     def _refresh_processes(self) -> None:
@@ -1413,30 +2351,140 @@ class NetworkMonitorApp(tk.Tk):
         probe_target = ""
         target_text = f"{process_name} (PID {self.selected_pid})"
         source = "none"
-        probe_target, source = self._choose_process_probe_target(self.selected_pid, pid_remote)
+        probe_target, source = self._choose_process_probe_target(
+            self.selected_pid,
+            pid_remote,
+            snapshot.endpoint_telemetry,
+        )
 
         self.target_probe.set_target(probe_target)
         latency_ms, loss_pct = self.target_probe.get_latest()
+
+        application_health = self._assess_process_application_health(
+            pid=self.selected_pid,
+            probe_target=probe_target,
+            selected_endpoint=self._selected_endpoint_by_pid.get(self.selected_pid),
+            snapshot=snapshot,
+            path_rtt_ms=latency_ms,
+        )
 
         ip = probe_target if self._is_ip_address(probe_target) else ""
         location = self._resolve_ip_location(ip)
 
         if source == "manual":
             target_text += f"  |  手动锁定：{probe_target}（{location}）"
+        elif source == "ranked":
+            target_text += f"  |  数据面评分：{probe_target}"
         elif source == "primary":
             target_text += f"  |  主服务器优先：{probe_target}"
         elif source == "active":
             target_text += f"  |  最活跃远端：{probe_target}"
 
-        return CurrentMetrics(target_text, rate.up_bps, rate.down_bps, latency_ms, loss_pct, ip, location, probe_target)
+        return CurrentMetrics(
+            target_text,
+            rate.up_bps,
+            rate.down_bps,
+            latency_ms,
+            loss_pct,
+            ip,
+            location,
+            probe_target,
+            application_health.status,
+            application_health.stall_ms,
+            application_health.confidence,
+            application_health.reason,
+        )
 
-    def _choose_process_probe_target(self, pid: int, pid_remote: dict[str, RateCounter]) -> tuple[str, str]:
-        """按优先级选择进程探测目标：手动锁定 > 主服务器 > 最活跃。"""
+    @staticmethod
+    def _assess_process_application_health(
+        *,
+        pid: int,
+        probe_target: str,
+        selected_endpoint: EndpointKey | None,
+        snapshot: SampleSnapshot,
+        path_rtt_ms: float | None,
+    ) -> ApplicationHealth:
+        """将当前进程的目标 IP 映射到端点流健康状态。"""
+        if not probe_target:
+            return ApplicationHealth(
+                status="NO_ENDPOINT",
+                path_rtt_ms=path_rtt_ms,
+                stall_ms=0,
+                confidence="low",
+                reason="当前进程没有可用远端端点",
+            )
+
+        if (
+            selected_endpoint is not None
+            and selected_endpoint.pid == pid
+            and selected_endpoint.remote_ip == probe_target
+            and selected_endpoint in snapshot.endpoint_telemetry
+        ):
+            return evaluate_application_health(
+                snapshot.endpoint_telemetry[selected_endpoint],
+                now=time.monotonic(),
+                path_rtt_ms=path_rtt_ms,
+            )
+
+        candidates = [
+            (key, telemetry)
+            for key, telemetry in snapshot.endpoint_telemetry.items()
+            if key.pid == pid and key.remote_ip == probe_target
+        ]
+        if not candidates:
+            return ApplicationHealth(
+                status="NO_ENDPOINT_DATA",
+                path_rtt_ms=path_rtt_ms,
+                stall_ms=0,
+                confidence="low",
+                reason="尚未采集到该目标端点的流数据",
+            )
+
+        _key, telemetry = max(candidates, key=lambda item: item[1].last_seen)
+        return evaluate_application_health(
+            telemetry,
+            now=max(telemetry.last_seen, time.monotonic()),
+            path_rtt_ms=path_rtt_ms,
+        )
+
+    def _choose_process_probe_target(
+        self,
+        pid: int,
+        pid_remote: dict[str, RateCounter],
+        endpoint_telemetry: dict[EndpointKey, EndpointTelemetry],
+    ) -> tuple[str, str]:
+        """按优先级选择进程探测目标：手动锁定 > 数据面评分 > 旧策略回退。"""
         manual_ip = self._process_manual_remote.get(pid, "")
+        endpoint_snapshot = {
+            key: telemetry
+            for key, telemetry in endpoint_telemetry.items()
+            if key.pid == pid
+        }
 
         # 用户主动点击后，手动锁定具有最高优先级
         if manual_ip:
+            same_ip_endpoints = {
+                key: telemetry
+                for key, telemetry in endpoint_snapshot.items()
+                if key.remote_ip == manual_ip
+            }
+            if same_ip_endpoints:
+                self._selected_endpoint_by_pid[pid] = self._endpoint_ranker.rank(
+                    same_ip_endpoints,
+                    now=time.monotonic(),
+                )[0].key
             return manual_ip, "manual"
+
+        if endpoint_snapshot:
+            current = self._selected_endpoint_by_pid.get(pid)
+            selected = self._endpoint_ranker.choose(
+                endpoint_snapshot,
+                now=time.monotonic(),
+                current=current,
+            )
+            if selected is not None:
+                self._selected_endpoint_by_pid[pid] = selected
+                return selected.remote_ip, "ranked"
 
         if not pid_remote:
             return "", "none"
@@ -1639,6 +2687,13 @@ class NetworkMonitorApp(tk.Tk):
         self.location_label.configure(text=f"IP 归属地：{metrics.location}")
         self.quality_value.configure(text=f"质量：{quality_text(metrics.latency_ms, metrics.loss_pct)}")
 
+        app_text = metrics.application_status
+        if metrics.application_stall_ms > 0:
+            app_text += f"，空窗 {metrics.application_stall_ms / 1000:.1f}s"
+        if metrics.application_confidence:
+            app_text += f"，置信度：{metrics.application_confidence}"
+        self.application_health_value.configure(text=f"应用流：{app_text}")
+
         level, label = self._calc_strength_level(metrics)
         self._render_strength(level)
         self.strength_text.configure(text=f"{level}/5（{label}）")
@@ -1707,6 +2762,10 @@ class NetworkMonitorApp(tk.Tk):
         )
         
         # 写入延迟图表
+        if metrics.application_status == "FLOW_STALL" and not event_type:
+            event_type = "disconnect"
+            event_desc = metrics.application_reason or "应用数据流中断"
+
         if event_type in ("high_latency", "disconnect"):
             self.latency_chart.append(
                 {"延迟": self._latency_value_for_chart(metrics.latency_ms)},
@@ -1770,7 +2829,8 @@ class NetworkMonitorApp(tk.Tk):
         """
         # 不可用样本：沿用上一有效值，避免图表突然掉到 0 造成视觉误抖
         if latency_ms is None:
-            return float(self._latency_ema_ms or 0.0)
+            self._latency_ema_ms = None
+            return chart_latency_value(None)
 
         raw = float(max(latency_ms, 0.0))
         if self._latency_ema_ms is None:
@@ -1979,6 +3039,10 @@ class NetworkMonitorApp(tk.Tk):
         if probe_diag.last_update > 0 and (now - probe_diag.last_update) > 3.5:
             return "软件探测超时", False, False
 
+        if metrics.application_status == "FLOW_STALL":
+            # 游戏数据流中断不等同于本机网络不可达，不能写入“真实断网/重连”统计。
+            return "应用数据流中断", False, True
+
         probe_ok = metrics.latency_ms is not None
         return ("正常" if probe_ok else "网络不可用"), True, probe_ok
 
@@ -2048,6 +3112,11 @@ class NetworkMonitorApp(tk.Tk):
             score -= 35
         else:
             score -= max(metrics.latency_ms - 20.0, 0.0) * 0.35
+
+        if metrics.application_status == "FLOW_STALL":
+            score -= 55
+        elif metrics.application_status == "PATH_DEGRADED":
+            score -= 20
 
         score -= metrics.loss_pct * 2.6
         score += min((metrics.down_bps / 1_000_000) * 1.5, 12.0)
@@ -2372,13 +3441,9 @@ class NetworkMonitorApp(tk.Tk):
             fp.write(f"- 4格（强）：{self._session_level_counts.get(4, 0)}\n")
             fp.write(f"- 5格（极强）：{self._session_level_counts.get(5, 0)}\n")
 
-        # AI 分析部分
-        ai_analysis_text = ""
-        ai_error_occurred = False
-        if self.ai_config.enabled:
-            # 构建报表上下文
+        # AI 报表分析在后台执行，避免外部 API 阻塞 Tkinter 主线程。
+        if self._session_ai_report_enabled and self.ai_config.enabled:
             high_ratio = (self._high_latency_frames / self._total_frames * 100.0) if self._total_frames > 0 else 0.0
-            
             report_ctx = ReportContext(
                 target_name=latest_target,
                 target_ip=latest_ip,
@@ -2407,32 +3472,19 @@ class NetworkMonitorApp(tk.Tk):
                 strength_distribution=dict(self._session_level_counts),
             )
 
-            # 调用 AI 分析
-            ai_analysis_text = analyze_report(self.ai_config, report_ctx)
-
-            # 检查是否发生错误
-            if ai_analysis_text.startswith("[AI 分析]"):
-                ai_error_occurred = True
-                # 将错误信息也写入报表文件
+            def append_ai_report() -> None:
+                analysis_text = analyze_report(self.ai_config, report_ctx)
+                heading = "AI 智能分析（失败）" if analysis_text.startswith("[AI 分析]") else "AI 智能分析报告"
                 with report_path.open("a", encoding="utf-8") as fp:
                     fp.write("\n\n" + "=" * 42 + "\n")
-                    fp.write("AI 智能分析（失败）\n")
+                    fp.write(heading + "\n")
                     fp.write("=" * 42 + "\n")
-                    fp.write(f"配置模型：{self.ai_config.model}\n")
+                    fp.write(f"分析模型：{self.ai_config.model}\n")
                     fp.write(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-                    fp.write(ai_analysis_text)
+                    fp.write(analysis_text or "模型未返回分析内容。")
                     fp.write("\n")
-            else:
-                # 将 AI 分析结果追加到报表文件
-                if ai_analysis_text:
-                    with report_path.open("a", encoding="utf-8") as fp:
-                        fp.write("\n\n" + "=" * 42 + "\n")
-                        fp.write("AI 智能分析报告\n")
-                        fp.write("=" * 42 + "\n")
-                        fp.write(f"分析模型：{self.ai_config.model}\n")
-                        fp.write(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-                        fp.write(ai_analysis_text)
-                        fp.write("\n")
+
+            Thread(target=append_ai_report, name="ai-report-analysis", daemon=True).start()
 
         # 构建结束消息
         end_message = (
@@ -2443,11 +3495,8 @@ class NetworkMonitorApp(tk.Tk):
             f"平均丢包：{avg_loss:.2f}%"
         )
 
-        if self.ai_config.enabled:
-            if ai_error_occurred:
-                end_message += f"\n\n⚠️ AI 分析失败，请查看报表文件中的错误详情"
-            elif ai_analysis_text:
-                end_message += f"\n\n✅ AI 分析已完成"
+        if self._session_ai_report_enabled and self.ai_config.enabled:
+            end_message += "\n\nAI 分析正在后台生成，完成后将追加到报表文件。"
 
         messagebox.showinfo("监听结束", end_message)
 

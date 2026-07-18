@@ -51,6 +51,7 @@ class AIConfig:
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
     enabled: bool = False
+    auto_manage: bool = False
     timeout: float = 30.0
     temperature: float = 0.3
     max_tokens: int = 2000  # 默认 2000，最大 8192（DeepSeek 限制）

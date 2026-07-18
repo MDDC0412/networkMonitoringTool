@@ -14,6 +14,8 @@ class RealtimeChart(ttk.Frame):
     - 通过 fixed_y_max 支持固定纵轴（如丢包率 0-100%）。
     """
 
+    MIN_CANVAS_HEIGHT = 170
+
     def __init__(
         self,
         master: tk.Misc,
@@ -45,7 +47,12 @@ class RealtimeChart(ttk.Frame):
         self._title_label = ttk.Label(self, text=title)
         self._title_label.pack(anchor="w", padx=4, pady=(0, 2))
 
-        self.canvas = tk.Canvas(self, height=170, bg="#0f1720", highlightthickness=0)
+        self.canvas = tk.Canvas(
+            self,
+            height=self.MIN_CANVAS_HEIGHT,
+            bg="#0f1720",
+            highlightthickness=0,
+        )
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _event: self.redraw())
 
@@ -345,4 +352,3 @@ class RealtimeChart(ttk.Frame):
                 fill=color,
                 outline=""
             )
-

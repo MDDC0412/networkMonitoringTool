@@ -9,6 +9,53 @@ import subprocess
 import time
 
 
+def network_from_ip_prefix(ip: str, prefix_length: int):
+    """根据 IP 和前缀长度计算真实 IPv4 网段。"""
+    address = ipaddress.IPv4Address(str(ip).strip())
+    prefix = int(prefix_length)
+    if prefix < 0 or prefix > 32:
+        raise ValueError("IPv4 prefix length must be between 0 and 32")
+    return ipaddress.ip_network(f"{address}/{prefix}", strict=False)
+
+
+def enumerate_network_hosts(network, local_ips: set[str] | None = None) -> list[str]:
+    """枚举网段中的主机地址，排除本机地址并保持排序。"""
+    excluded = {str(item) for item in (local_ips or set())}
+    return [str(host) for host in network.hosts() if str(host) not in excluded]
+
+
+def merge_lan_devices(
+    *sources: list[tuple[str, str, str]],
+    arp_items: list[tuple[str, str, str]] | None = None,
+    neighbor_items: list[tuple[str, str, str]] | None = None,
+    probe_items: list[tuple[str, str, str]] | None = None,
+) -> dict[str, tuple[str, str, str]]:
+    """按 IP 合并 ARP、邻居表和主动探测结果。"""
+    all_sources = list(sources)
+    all_sources.extend(
+        item for item in (arp_items, neighbor_items, probe_items) if item is not None
+    )
+    merged: dict[str, tuple[str, str, str]] = {}
+    for source in all_sources:
+        for ip, mac, state in source:
+            normalized_ip = str(ip).strip()
+            if not normalized_ip:
+                continue
+            old = merged.get(normalized_ip)
+            if old is None:
+                merged[normalized_ip] = (normalized_ip, str(mac).strip().lower(), str(state).strip().lower())
+                continue
+
+            old_mac = old[1]
+            old_state = old[2]
+            merged[normalized_ip] = (
+                normalized_ip,
+                old_mac or str(mac).strip().lower(),
+                old_state if old_state not in {"", "unknown"} else str(state).strip().lower(),
+            )
+    return merged
+
+
 def list_processes() -> list[tuple[int, str]]:
     """通过系统 tasklist 命令获取进程列表。
 
@@ -61,24 +108,19 @@ def list_lan_devices(force_discover: bool = False) -> list[tuple[str, str, str]]
     - 列表元素为 (ip, mac, type)
     - 仅保留私网 IPv4 且非多播/广播地址
     """
-    devices: dict[str, tuple[str, str, str]] = {}
-
-    for item in _list_lan_from_arp():
-        devices[item[0]] = item
-
-    for item in _list_lan_from_powershell():
-        devices[item[0]] = item
-
-    if not devices and force_discover:
-        _warmup_lan_neighbors()
-        # warmup 后重查一次
-        for item in _list_lan_from_arp():
-            devices[item[0]] = item
-        for item in _list_lan_from_powershell():
-            devices[item[0]] = item
-
     local_ips = set(_list_local_private_ipv4s())
     gateways = set(_list_default_gateways())
+    devices = merge_lan_devices(_list_lan_from_arp(), _list_lan_from_powershell())
+
+    if force_discover:
+        networks = _list_local_private_networks()
+        _warmup_lan_neighbors(networks=networks, local_ips=local_ips)
+        # 主动探测后重查一次，合并旧缓存与新增邻居
+        devices = merge_lan_devices(
+            list(devices.values()),
+            _list_lan_from_arp(),
+            _list_lan_from_powershell(),
+        )
 
     normalized: list[tuple[str, str, str]] = []
     for ip, mac, state in devices.values():
@@ -91,6 +133,12 @@ def list_lan_devices(force_discover: bool = False) -> list[tuple[str, str, str]]
             normalized.append((gw, "--", "网关/路由器"))
 
     return sorted(normalized, key=lambda item: tuple(int(part) for part in item[0].split(".")))
+
+
+def get_default_gateway() -> str:
+    """返回当前网络优先级最高的有效 IPv4 默认网关。"""
+    gateways = _list_default_gateways()
+    return gateways[0] if gateways else ""
 
 
 def _list_lan_from_arp() -> list[tuple[str, str, str]]:
@@ -170,38 +218,57 @@ def _list_lan_from_powershell() -> list[tuple[str, str, str]]:
     return list(devices.values())
 
 
-def _warmup_lan_neighbors() -> None:
-    """主动探测部分网段，尽量填充邻居表。"""
-    local_ips = _list_local_private_ipv4s()
-    if not local_ips:
-        return
+def _list_local_private_networks() -> list:
+    """读取网卡 IPv4/PrefixLength 并转换为私网网段。"""
+    command = (
+        "Get-NetIPAddress -AddressFamily IPv4 | "
+        "Select-Object IPAddress,PrefixLength | ConvertTo-Csv -NoTypeInformation"
+    )
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=8,
+        )
+    except Exception:
+        return []
 
-    candidates: set[str] = set()
-    for ip in local_ips:
-        parts = ip.split(".")
-        if len(parts) != 4:
+    if completed.returncode != 0 or not completed.stdout.strip():
+        return []
+
+    networks: dict[str, object] = {}
+    for row in csv.DictReader(StringIO(completed.stdout)):
+        ip_text = str(row.get("IPAddress") or "").strip()
+        prefix_text = str(row.get("PrefixLength") or "").strip()
+        if not ip_text:
             continue
-        base = ".".join(parts[:3])
         try:
-            last = int(parts[3])
-        except Exception:
-            last = 1
+            network = network_from_ip_prefix(ip_text, int(prefix_text))
+        except (TypeError, ValueError):
+            continue
+        if not _is_private_unicast_ipv4(ip_text):
+            continue
+        networks[str(network)] = network
+    return list(networks.values())
 
-        # 常见路由地址 + 前 32 个地址 + 本机附近地址
-        candidates.add(f"{base}.1")
-        candidates.add(f"{base}.254")
-        for idx in range(1, 33):
-            candidates.add(f"{base}.{idx}")
-        for idx in range(max(1, last - 16), min(254, last + 16) + 1):
-            candidates.add(f"{base}.{idx}")
 
-    # 排除本机 IP
-    for ip in local_ips:
-        candidates.discard(ip)
+def _warmup_lan_neighbors(networks=None, local_ips: set[str] | None = None) -> None:
+    """主动探测部分网段，尽量填充邻居表。"""
+    local_ip_list = list(local_ips or set(_list_local_private_ipv4s()))
+    local_ip_set = set(local_ip_list)
+    networks = list(networks or [])
+    if not networks:
+        networks = [
+            network_from_ip_prefix(ip, 24)
+            for ip in local_ip_list
+            if _is_private_unicast_ipv4(ip)
+        ]
 
-    targets = sorted(candidates)
-    if len(targets) > 96:
-        targets = targets[:96]
+    if not local_ip_list:
+        return
 
     def _ping(ip: str) -> None:
         try:
@@ -216,9 +283,35 @@ def _warmup_lan_neighbors() -> None:
         except Exception:
             pass
 
-    with ThreadPoolExecutor(max_workers=32) as pool:
-        for ip in targets:
-            pool.submit(_ping, ip)
+    def _probe_batch(batch: list[str]) -> None:
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            futures = [pool.submit(_ping, ip) for ip in batch]
+            for future in futures:
+                try:
+                    future.result(timeout=1.5)
+                except Exception:
+                    pass
+
+    # 逐网段流式分批，不预先创建/排序超大 CIDR 的完整主机列表。
+    batch_size = 256
+    seen_networks: set[str] = set()
+    for network in networks:
+        network_key = str(network)
+        if network_key in seen_networks:
+            continue
+        seen_networks.add(network_key)
+
+        batch: list[str] = []
+        for host in network.hosts():
+            target = str(host)
+            if target in local_ip_set:
+                continue
+            batch.append(target)
+            if len(batch) >= batch_size:
+                _probe_batch(batch)
+                batch = []
+        if batch:
+            _probe_batch(batch)
 
     # 等邻居表更新
     time.sleep(0.2)
@@ -362,7 +455,7 @@ def _is_private_unicast_ipv4(ip: str) -> bool:
 
     if not addr.is_private:
         return False
-    if addr.is_multicast or addr.is_unspecified or addr.is_loopback:
+    if addr.is_multicast or addr.is_unspecified or addr.is_loopback or addr.is_link_local:
         return False
 
     return True
